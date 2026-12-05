@@ -1,0 +1,115 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.optimize import curve_fit
+
+# 1. 데이터 정의
+N_data = np.array([
+    3.0e4, 3.8e4, 4.8e4, 6.0e4, 7.6e4, 9.8e4, 1.25e5, 1.55e5, 1.9e5, 2.3e5,
+    2.9e5, 3.6e5, 4.5e5, 5.6e5, 7.1e5, 9.0e5, 1.15e6, 1.45e6, 1.85e6, 2.35e6,
+    3.0e6, 3.8e6, 4.8e6, 6.0e6, 7.6e6, 9.8e6, 1.25e7, 1.58e7, 2.0e7, 2.5e7,
+    3.2e7, 4.0e7, 5.1e7
+])
+
+S_data = np.array([
+    76.0, 73.4, 72.3, 70.8, 69.6, 68.6, 67.6, 66.7, 65.7, 65.3,
+    64.8, 64.7, 64.3, 64.1, 63.9, 63.9, 63.9, 63.9, 63.9, 63.8,
+    63.8, 63.8, 63.8, 63.65, 63.5, 63.3, 63.1, 62.7, 62.5, 62.15,
+    61.7, 61.3, 60.8
+])
+
+logN_all = np.log10(N_data)
+mask_hcf = N_data <= 5e6
+mask_vhcf = N_data > 5e6
+
+# 2. 개별 모델 정의
+# (1) HCF 모델: 4-파라미터 Weibull (스케일 안정형)
+def sigma_hcf(logN, Sf, A, Nc1, k1):
+    return Sf + A * np.exp(-((np.maximum(logN, 1e-6) / Nc1) ** k1))
+
+# (2) VHCF 모델: 선형 하락 (sigma_VHCF = a - b * log10(N))
+def sigma_vhcf(logN, a, b):
+    return a - b * logN
+
+# (3) 시그모이드 가중치 함수 w(N)
+def sigmoid_weight(logN, k, logN_trans):
+    z = np.clip(-k * (logN - logN_trans), -60, 60)
+    return 1.0 / (1.0 + np.exp(z))
+
+# (4) 시그모이드 결합 전체 S-N 모델
+def sigmoid_blended_sn(logN, Sf, A, Nc1, k1, a, b, k, logN_trans):
+    w = sigmoid_weight(logN, k, logN_trans)
+    return (1.0 - w) * sigma_hcf(logN, Sf, A, Nc1, k1) + w * sigma_vhcf(logN, a, b)
+
+# 3. 단계별 초기값 추정 후 전체 피팅
+# 1단계: HCF 구간 피팅
+popt_hcf, _ = curve_fit(
+    sigma_hcf, logN_all[mask_hcf], S_data[mask_hcf],
+    p0=[63.82, 48.0, 4.2, 4.1],
+    bounds=([63.5, 1.0, 2.0, 0.5], [64.2, 200.0, 6.5, 15.0]),
+    maxfev=50000
+)
+
+# 2단계: VHCF 구간 선형 피팅 (N > 1e7 부근 기울기 확보)
+mask_vhcf_tail = N_data >= 1e7
+slope, intercept = np.polyfit(logN_all[mask_vhcf_tail], S_data[mask_vhcf_tail], 1)
+a_init, b_init = intercept, -slope
+
+# 3단계: 전체 구간 시그모이드 결합 모델 동시 최적화
+p0_all = [*popt_hcf, a_init, b_init, 6.0, 7.05]
+lower_all = [popt_hcf[0] - 0.05, popt_hcf[1] * 0.85, 2.0, 0.5, a_init - 15.0, 0.5, 1.5, 6.6]
+upper_all = [popt_hcf[0] + 0.05, popt_hcf[1] * 1.15, 6.5, 15.0, a_init + 15.0, 10.0, 25.0, 7.5]
+
+popt_all, _ = curve_fit(
+    sigmoid_blended_sn, logN_all, S_data,
+    p0=p0_all, bounds=(lower_all, upper_all), maxfev=100000
+)
+
+Sf_fit, A_fit, Nc1_fit, k1_fit, a_fit, b_fit, k_fit, logN_trans_fit = popt_all
+B1_fit = Nc1_fit ** (-k1_fit)
+
+print(f"HCF  : Sf = {Sf_fit:.4f}, A = {A_fit:.4f}, B1 = {B1_fit:.4e}, C1 = {k1_fit:.4f}")
+print(f"VHCF : a = {a_fit:.4f}, b = {b_fit:.4f} (sigma_VHCF = {a_fit:.2f} - {b_fit:.2f}*log10(N))")
+print(f"Trans: k = {k_fit:.4f}, log10(N_trans) = {logN_trans_fit:.4f} (N_trans = {10**logN_trans_fit:.2e})")
+
+# 4. 시각화
+N_plot = np.logspace(4.4, 7.8, 500)
+logN_plot = np.log10(N_plot)
+
+S_blend = sigmoid_blended_sn(logN_plot, *popt_all)
+S_hcf_only = sigma_hcf(logN_plot, Sf_fit, A_fit, Nc1_fit, k1_fit)
+S_vhcf_only = sigma_vhcf(logN_plot, a_fit, b_fit)
+
+fig, (ax1, ax2) = plt.subplots(
+    2, 1, figsize=(7.5, 6.8), sharex=True,
+    gridspec_kw={'height_ratios': [3, 1], 'hspace': 0.12}
+)
+
+# 상단: S-N 곡선 피팅 결과
+ax1.semilogx(N_data[mask_hcf], S_data[mask_hcf], 'ko', label='50% Data ($N \\leq 5\\times 10^6$)')
+ax1.semilogx(N_data[mask_vhcf], S_data[mask_vhcf], 'ko', fillstyle='none', label='50% Data (VHCF, $N > 5\\times 10^6$)')
+ax1.semilogx(N_plot, S_hcf_only, 'b--', lw=1.2, alpha=0.65, label=f'$\\sigma_{{HCF}}(N)$ ($S_f={Sf_fit:.2f}$)')
+ax1.semilogx(N_plot, S_vhcf_only, 'g:', lw=1.4, alpha=0.75, label='$\\sigma_{VHCF}(N)$ (Linear)')
+ax1.semilogx(N_plot, S_blend, 'r-', lw=2.3, label='Sigmoid-Blended Fit $\\sigma_a(N)$')
+ax1.axvline(10 ** logN_trans_fit, color='gray', ls='-.', lw=1.0, alpha=0.7,
+            label=f'$N_{{trans}} = 10^{{{logN_trans_fit:.2f}}}$')
+
+ax1.set_xlim(1e4, 1e8)
+ax1.set_ylim(55, 77)
+ax1.set_ylabel('Stress amplitude, $\\sigma_a$ ($\\mathrm{kgf/mm^2}$)')
+ax1.set_title('Sigmoid-Blended Two-Stage S-N Curve Fit')
+ax1.grid(True, which='both', linestyle=':', alpha=0.6)
+ax1.legend(loc='upper right', fontsize=9.5)
+
+# 하단: 시그모이드 가중치 w(N) 변화 추이
+w_plot = sigmoid_weight(logN_plot, k_fit, logN_trans_fit)
+ax2.semilogx(N_plot, w_plot, 'm-', lw=2.0, label='Weight $w(N)$')
+ax2.axvline(10 ** logN_trans_fit, color='gray', ls='-.', lw=1.0, alpha=0.7)
+ax2.axhline(0.5, color='gray', ls=':', lw=0.9)
+ax2.set_ylim(-0.05, 1.05)
+ax2.set_xlabel('Cycle to failure, $N$')
+ax2.set_ylabel('Weight $w(N)$')
+ax2.grid(True, which='both', linestyle=':', alpha=0.6)
+ax2.legend(loc='upper left', fontsize=9.5)
+
+plt.tight_layout()
+plt.show()
